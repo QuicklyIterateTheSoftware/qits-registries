@@ -34,10 +34,15 @@ class BlobOpenSegmentTest extends SegmentTestSupport {
   static final String OLD_LIBRARY_INSERT =
       "insert into blob_chunk (content_id, seq, bytes) values (?, ?, ?)";
 
-  /** What this library sends: the open segment named in the statement itself. */
+  /**
+   * What this library sends: the open segment named in the statement itself, derived from the
+   * partitions (qits-2791) rather than read from a row.
+   */
   static final String SEGMENTED_INSERT =
       "insert into blob_chunk (content_id, seq, bytes, segment)"
-          + " values (?, ?, ?, (select segment from blob_segment))";
+          + " values (?, ?, ?, ("
+          + BlobSegments.OPEN_SEGMENT_SQL
+          + "))";
 
   @Inject BlobSegments segments;
 
@@ -59,8 +64,8 @@ class BlobOpenSegmentTest extends SegmentTestSupport {
   @ParameterizedTest
   @ValueSource(strings = {OLD_LIBRARY_INSERT, SEGMENTED_INSERT})
   void anInsertCaughtByARollWaitsForItAndLandsInTheNewSegment(String insert) throws Exception {
-    // A real roll, held open at its last moment — the new partition attached, blob_segment moved,
-    // nothing committed — while an insert is sent. The insert must queue behind the roll (not fail
+    // A real roll, held open at its last moment — the new partition attached, nothing committed —
+    // while an insert is sent. The insert must queue behind the roll (not fail
     // with "no partition of relation found for row", which is what a writer holding the parent's
     // old partition list met before the roll blocked writers) and then land in the new segment.
     int from = openSegment();

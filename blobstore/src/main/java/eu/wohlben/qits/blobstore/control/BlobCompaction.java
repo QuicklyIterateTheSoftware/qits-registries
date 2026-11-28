@@ -22,8 +22,8 @@ import jakarta.inject.Inject;
  * short — so a call from inside {@code @Transactional} is refused with an {@link
  * IllegalStateException}. Call it from the sweep's plain, non-transactional body.
  *
- * <p><b>Safe before a consumer migrates.</b> On the pre-segment schema (no {@code blob_segment}
- * table, see {@code db/blobstore-segments-upgrade.sql}) a run changes nothing and answers {@link
+ * <p><b>Safe before a consumer migrates.</b> On the pre-segment schema (an unpartitioned {@code
+ * blob_chunk}, see {@code db/blobstore-segments-upgrade.sql}) a run changes nothing and answers {@link
  * CompactionResult.State#UNSEGMENTED}, with the disk figures still filled in. A sweep can call this
  * from the release that bumps the library, before the release that migrates.
  */
@@ -37,7 +37,7 @@ public class BlobCompaction {
    *
    * <p><b>Two disk figures, on purpose.</b> {@code blobTablesBytes*} is the blob tables' own
    * on-disk size — every partition of {@code blob_chunk} with its TOAST and index, plus {@code
-   * blob}, {@code blob_content} and {@code blob_segment} — and is what this run is accountable for.
+   * blob}, {@code blob_content} and, where it still exists, {@code blob_segment} — and is what this run is accountable for.
    * {@code databaseBytes*} is {@code pg_database_size} of the whole database, which is what the
    * volume sees and what other tables move too. Both are measured, not estimated: a dropped
    * partition's files are unlinked (or truncated to nothing until the next checkpoint) when the

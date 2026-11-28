@@ -109,8 +109,7 @@ class BlobShrinkTest extends SegmentTestSupport {
   private long blobTablesBytes() {
     return count(
         "select (select sum(pg_total_relation_size(relid)) from pg_partition_tree('blob_chunk'))"
-            + " + pg_total_relation_size('blob') + pg_total_relation_size('blob_content')"
-            + " + pg_total_relation_size('blob_segment')");
+            + " + pg_total_relation_size('blob') + pg_total_relation_size('blob_content')");
   }
 
   @Test

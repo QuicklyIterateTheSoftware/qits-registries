@@ -6,8 +6,11 @@
 -- db/blobstore-tables.sql instead, and both end in the same shape — except that an upgraded
 -- database carries one extra partition, blob_chunk_0, holding every chunk it stored before.
 --
--- RELEASE ORDER: either. A library from qits-2248 on detects whether blob_segment exists and, while
--- it does not, writes and reads exactly as before — so the bump can ship ahead of this migration. A
+-- A database that already ran this file's qits-2248 text (which also created a one-row blob_segment
+-- table) does not run it again: it runs db/blobstore-derived-open-segment-upgrade.sql.
+--
+-- RELEASE ORDER: either. A library from qits-2248 on detects whether blob_chunk is partitioned and,
+-- while it is not, writes and reads exactly as before — so the bump can ship ahead of this migration. A
 -- library OLDER than that keeps working on an upgraded database too, which a start-first deploy
 -- depends on (the previous instance serves uploads for a while after the new one's Flyway ran): it
 -- inserts chunks without a segment, and the column's default, blob_open_segment(), puts them in the
@@ -47,26 +50,13 @@ create unique index blob_chunk_0_pkey on blob_chunk_0 (content_id, seq, segment)
 alter table blob_chunk_0 drop constraint blob_chunk_pkey;
 alter table blob_chunk_0 add constraint blob_chunk_0_pkey primary key using index blob_chunk_0_pkey;
 
--- First the open segment and its default, as in db/blobstore-tables.sql: the parent below names the
--- function, so both must exist before it. The open segment is the one partition every new chunk is
--- written into. Exactly one row, which the `singleton` key and its check make structural rather than
--- a convention. The store's roll moves it forward, in the transaction that attaches the next
--- partition.
-create table blob_segment (
-    singleton  boolean primary key default true check (singleton),
-    segment    integer not null
-);
-
--- What blob_chunk.segment defaults to: the open segment, read when the row is inserted. VOLATILE, so
--- it is evaluated per row and never folded into a plan.
---
--- The default exists for writers that do not name a segment, and the one that matters is a library
--- older than qits-2248: consumers deploy start-first, so the previous instance keeps serving uploads
--- for a minute or more after the new instance's Flyway has migrated, inserting
--- `(content_id, seq, bytes)` as it always did. With this default those rows land in the open segment
--- like any other. The current library names the segment explicitly and gets the same answer.
+-- First the open segment's function, as in db/blobstore-tables.sql — see the reasoning there. The
+-- parent below names it as its default, so it must exist before it. The open segment is the highest
+-- attached partition (qits-2791); nothing stores it.
 create function blob_open_segment() returns integer language sql volatile as $$
-    select segment from blob_segment
+    select max(substring(pg_get_expr(c.relpartbound, c.oid) from 'FOR VALUES IN \((-?\d+)\)')::integer)
+    from pg_inherits i join pg_class c on c.oid = i.inhrelid
+    where i.inhparent = to_regclass('blob_chunk')
 $$;
 
 -- The parent, statement for statement as in db/blobstore-tables.sql — see the reasoning there.
@@ -91,4 +81,3 @@ alter table blob_chunk attach partition blob_chunk_0 for values in (0);
 -- nothing writes there again — an old library's inserts included, since the parent's default sends
 -- them to the open segment — and compaction drains and drops it once its live share falls.
 create table blob_chunk_1 partition of blob_chunk for values in (1);
-insert into blob_segment (segment) values (1);

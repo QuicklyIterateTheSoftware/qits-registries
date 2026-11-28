@@ -35,7 +35,23 @@ public final class BlobTables {
   /** The upgrade a consumer runs on the pre-segment schema — shipped, and applied unedited. */
   public static final String SEGMENTS_UPGRADE = "db/blobstore-segments-upgrade.sql";
 
+  /**
+   * The database for suites that run the store on the qits-2248 shape — the one-row {@code
+   * blob_segment} and the function that reads it — a consumer that bumped to a qits-2791 library and
+   * has not yet run {@code db/blobstore-derived-open-segment-upgrade.sql}.
+   */
+  static final String QITS_2248_DATABASE = "qits_blobstore_qits_2248_test";
+
+  /** The frozen qits-2248 DDL, kept as a test resource because the shipped file moved on. */
+  public static final String QITS_2248_DDL = "db/blobstore-tables-qits-2248.sql";
+
+  /** The upgrade a consumer runs on the qits-2248 shape — shipped, and applied unedited. */
+  public static final String DERIVED_OPEN_SEGMENT_UPGRADE =
+      "db/blobstore-derived-open-segment-upgrade.sql";
+
   private static boolean applied;
+
+  private static boolean qits2248Applied;
 
   private static boolean preSegmentsApplied;
 
@@ -70,6 +86,21 @@ public final class BlobTables {
         apply(url, PRE_SEGMENTS_DDL);
       }
       preSegmentsApplied = true;
+    }
+    return url;
+  }
+
+  /**
+   * The url of a database holding the qits-2248 blob tables, for a test profile that points the blob
+   * datasource there instead. Applied once per JVM, like {@link #preSegmentsUrl()}.
+   */
+  public static synchronized String qits2248Url() {
+    String url = EmbeddedPg.url(QITS_2248_DATABASE);
+    if (!qits2248Applied) {
+      if (!hasBlobTables(url)) {
+        apply(url, QITS_2248_DDL);
+      }
+      qits2248Applied = true;
     }
     return url;
   }

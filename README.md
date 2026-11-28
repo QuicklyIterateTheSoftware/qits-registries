@@ -143,6 +143,26 @@ qits-2248 keeps writing to an upgraded schema — which a start-first deploy nee
 instance serves uploads after the new one's Flyway has run — because `blob_chunk.segment` defaults to
 `blob_open_segment()`, the open segment. Only the new library rolls and compacts.
 
+### The open segment is derived, not stored (qits-2791)
+
+The open segment is the highest list bound among `blob_chunk`'s attached partitions. Nothing stores
+it. A roll always attaches `open + 1`, and compaction never drops the segment that was open when it
+started or any later one, so the highest partition is the open one by construction. Until qits-2791
+it was the one row of a `blob_segment` table, and on 2026-11-28 a truncate of the mirror's cache
+emptied that row and stopped every store for about 1.5 h (qits-2789). The row only repeated what
+the catalog holds.
+
+The library names the derived segment in its own chunk insert and drain copy
+(`BlobSegments.OPEN_SEGMENT_SQL`), and `blob_open_segment()`, the column default, has the same body.
+A consumer that ran the qits-2248 upgrade (it has a `blob_segment` table) copies
+`blobstore/src/main/resources/db/blobstore-derived-open-segment-upgrade.sql` verbatim into a
+migration of its own, which replaces the function and drops the table. **That migration ships only
+after the bump to a qits-2791 library is live**, because older libraries read the row in their own
+insert. Until it runs, the qits-2791 roll still moves the row forward, so an older instance serving
+beside it in a start-first deploy follows the roll. Truncating `blob`, `blob_content` and
+`blob_chunk` empties the partitions but never detaches one, so the store keeps storing and rolling
+after it. That makes the qits-2788 heal unnecessary, and it is gone.
+
 ## Building
 
     ./mvnw clean verify

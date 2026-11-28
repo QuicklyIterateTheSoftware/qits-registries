@@ -62,8 +62,18 @@ abstract class SegmentTestSupport extends ArtifactsTestSupport {
     assertEquals(blobId, servedDigest(blobId), "blob " + blobId + " must read back byte-identical");
   }
 
+  /** The open segment, as the store derives it: the highest attached partition. */
   int openSegment() {
-    return (int) count("select segment from blob_segment");
+    return (int) count(BlobSegments.OPEN_SEGMENT_SQL);
+  }
+
+  /** The highest {@code blob_chunk_N} by name — a second, independent reading of the catalog. */
+  int highestPartition() {
+    return (int)
+        count(
+            "select max(substring(c.relname from '^blob_chunk_(\\d+)$')::integer)"
+                + " from pg_inherits i join pg_class c on c.oid = i.inhrelid"
+                + " where i.inhparent = 'blob_chunk'::regclass");
   }
 
   boolean partitionExists(int segment) {

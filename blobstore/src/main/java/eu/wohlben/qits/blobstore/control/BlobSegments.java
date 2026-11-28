@@ -2,9 +2,7 @@ package eu.wohlben.qits.blobstore.control;
 
 import eu.wohlben.qits.blobstore.control.BlobCompaction.CompactionResult;
 import eu.wohlben.qits.blobstore.error.InternalServerErrorException;
-import io.quarkus.runtime.StartupEvent;
 import jakarta.enterprise.context.ApplicationScoped;
-import jakarta.enterprise.event.Observes;
 import jakarta.inject.Inject;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -38,7 +36,7 @@ import org.jboss.logging.Logger;
  *
  * <p><b>The way out is a file that can be dropped whole.</b> {@code blob_chunk} is list-partitioned
  * by a {@code segment} number (see {@code db/blobstore-tables.sql}). Every chunk is written into one
- * <em>open</em> segment, named by the single row of {@code blob_segment}; once that partition's
+ * <em>open</em> segment, the highest-numbered partition attached to {@code blob_chunk}; once its
  * on-disk size passes {@code qits.artifacts.blobs.segment-size}, the next promote <b>rolls</b> to a
  * fresh partition. Closed segments only ever lose rows, to deletes. {@link #compact} — reached
  * through {@link BlobCompaction} — finds the closed segments that are mostly dead, moves their few
@@ -51,12 +49,21 @@ import org.jboss.logging.Logger;
  * <p><b>The invariants that make it safe</b>, each restated where it is enforced:
  *
  * <ul>
- *   <li><b>A chunk insert names its segment in the statement that writes it</b> — {@code
- *       (select segment from blob_segment)} in the {@code VALUES} — so there is no window between
- *       choosing a segment and writing into it beyond one statement's own snapshot. A writer that
- *       names none gets the same answer from the column default, {@code blob_open_segment()}. A
+ *   <li><b>The open segment is derived from the catalog, never stored</b> (qits-2791): it is the
+ *       highest list bound among {@code blob_chunk}'s attached partitions, {@link
+ *       #OPEN_SEGMENT_SQL}. A roll always attaches {@code open + 1}, and compaction never drops the
+ *       segment open when it started or any later one, so the highest partition is the open one by
+ *       construction. There is no row to lose: the {@code blob_segment} row this replaced was
+ *       emptied by a cache truncate on 2026-11-28 and stopped every store (qits-2788, qits-2789).
+ *   <li><b>A chunk insert names its segment in the statement that writes it</b> — that derivation
+ *       as a scalar subquery in the {@code VALUES} — so there is no window between choosing a
+ *       segment and writing into it beyond one statement's own snapshot. A writer that names none
+ *       gets the answer from the column default, {@code blob_open_segment()}, whose body is the same
+ *       derivation once a consumer has run {@code db/blobstore-derived-open-segment-upgrade.sql}. A
  *       roll blocks every writer on the parent while it attaches the next partition, so a statement
- *       that reads the new number always routes against a partition list that contains it.
+ *       that reads the new number always routes against a partition list that contains it, and one
+ *       whose snapshot predates the roll's commit reads the previous number, whose partition is
+ *       still attached and cannot be dropped while the writer holds its lock on the parent.
  *   <li><b>A compaction run never drains the segment that was open when it started</b>, nor any
  *       later one. A writer whose statement read the old open number before a roll committed is
  *       therefore always writing into a segment this run leaves alone.
@@ -74,8 +81,8 @@ import org.jboss.logging.Logger;
  * </ul>
  *
  * <p><b>Backward compatible by detection.</b> A consumer that has not run {@code
- * db/blobstore-segments-upgrade.sql} has no {@code blob_segment} table and a plain {@code
- * blob_chunk} without the column. That is detected once, lazily, and while it holds the store
+ * db/blobstore-segments-upgrade.sql} has a plain, unpartitioned {@code blob_chunk} without the
+ * column. That is detected once, lazily, and while it holds the store
  * writes exactly as it always did: inserts omit the segment, a roll is a no-op, and compaction
  * answers {@link CompactionResult.State#UNSEGMENTED}. Detection is repeated at the head of every
  * compaction run and whenever a chunk insert fails the way a schema change under a running process
@@ -114,6 +121,21 @@ class BlobSegments {
   private static final String ROLL_LOCK = "qits.blobstore.segment-roll";
 
   private static final String COMPACTION_LOCK = "qits.blobstore.segment-compaction";
+
+  /**
+   * The open segment: the highest list bound among {@code blob_chunk}'s attached partitions, or
+   * NULL if it has none. Read through the ordinary MVCC snapshot, so a roll's new partition counts
+   * from the moment the roll commits and not before.
+   *
+   * <p>{@code to_regclass}, not a {@code 'blob_chunk'::regclass} literal: the same text is the body
+   * of {@code blob_open_segment()} in {@code db/blobstore-tables.sql}, which creates the function
+   * before the table it reads, and a regclass literal is resolved when the body is validated. Keep
+   * the two texts identical — {@code BlobDerivedOpenSegmentTest} asserts they agree.
+   */
+  static final String OPEN_SEGMENT_SQL =
+      "select max(substring(pg_get_expr(c.relpartbound, c.oid) from 'FOR VALUES IN \\((-?\\d+)\\)')::integer)"
+          + " from pg_inherits i join pg_class c on c.oid = i.inhrelid"
+          + " where i.inhparent = to_regclass('blob_chunk')";
 
   private static final Pattern LIST_BOUND = Pattern.compile("FOR VALUES IN \\((-?\\d+)\\)");
 
@@ -166,7 +188,7 @@ class BlobSegments {
   @ConfigProperty(name = "qits.artifacts.blobs.compaction.shrink-budget", defaultValue = "1073741824")
   long shrinkBudget;
 
-  /** Null until first asked; then whether {@code blob_segment} exists. See the class comment. */
+  /** Null until first asked; then whether {@code blob_chunk} is partitioned. See the class comment. */
   private volatile Boolean segmented;
 
   private volatile long rollRetryAfterNanos = System.nanoTime();
@@ -182,7 +204,10 @@ class BlobSegments {
             "Failed to detect the blob segment schema",
             connection -> {
               try (Statement select = connection.createStatement();
-                  ResultSet row = select.executeQuery("select to_regclass('blob_segment') is not null")) {
+                  ResultSet row =
+                      select.executeQuery(
+                          "select coalesce((select relkind = 'p' from pg_class"
+                              + " where oid = to_regclass('blob_chunk')), false)")) {
                 row.next();
                 return row.getBoolean(1);
               }
@@ -212,13 +237,6 @@ class BlobSegments {
     try {
       insertOnce(contentId, seq, bytes, asSegmented);
     } catch (InternalServerErrorException e) {
-      if (asSegmented && noOpenSegmentIn(e)) {
-        // The row is gone (qits-2788: a cache truncate took it), so the open segment read NULL and
-        // no partition took the chunk. Put the row back and send the chunk again, once.
-        healQuietly();
-        insertOnce(contentId, seq, bytes, true);
-        return;
-      }
       if (!schemaMovedUnder(e, asSegmented)) {
         throw e;
       }
@@ -237,10 +255,15 @@ class BlobSegments {
           try (PreparedStatement insert =
               connection.prepareStatement(
                   asSegmented
-                      // A scalar subquery in VALUES, not INSERT ... SELECT: an empty blob_segment
-                      // must fail on the NOT NULL rather than insert zero rows and lose a chunk.
+                      // The derivation named here rather than left to the column default: until a
+                      // consumer runs db/blobstore-derived-open-segment-upgrade.sql the default is
+                      // still the qits-2248 function, which reads the blob_segment row a cache
+                      // truncate can take (qits-2789). A scalar subquery in VALUES, not INSERT ...
+                      // SELECT, so a NULL fails the statement rather than inserting zero rows.
                       ? "insert into blob_chunk (content_id, seq, bytes, segment)"
-                          + " values (?, ?, ?, (select segment from blob_segment))"
+                          + " values (?, ?, ?, ("
+                          + OPEN_SEGMENT_SQL
+                          + "))"
                       : "insert into blob_chunk (content_id, seq, bytes) values (?, ?, ?)")) {
             insert.setObject(1, contentId);
             insert.setInt(2, seq);
@@ -249,151 +272,6 @@ class BlobSegments {
           }
           return null;
         });
-  }
-
-  /**
-   * Whether a segmented insert failed because {@code blob_segment} holds no row: it failed the way a
-   * NULL segment fails — no partition for it, or the NOT NULL if routing let it through — and the
-   * table is empty now. Asked only on a failure, so the happy path pays nothing for it.
-   */
-  private boolean noOpenSegmentIn(RuntimeException e) {
-    if (!(e.getCause() instanceof SQLException sql)) {
-      return false;
-    }
-    String state = sql.getSQLState();
-    if (!CHECK_VIOLATION.equals(state) && !NOT_NULL_VIOLATION.equals(state)) {
-      return false;
-    }
-    try {
-      return !openSegmentRowExists();
-    } catch (RuntimeException unreadable) {
-      return false;
-    }
-  }
-
-  private boolean openSegmentRowExists() {
-    return db.autocommit(
-        "Failed to read the open blob segment",
-        connection -> {
-          try (Statement select = connection.createStatement();
-              ResultSet row = select.executeQuery("select exists (select 1 from blob_segment)")) {
-            row.next();
-            return row.getBoolean(1);
-          }
-        });
-  }
-
-  /**
-   * One check at boot: a store whose {@code blob_segment} row went missing while it was down heals
-   * before the first upload rather than on it. Never fatal, like the staging sweep beside it: the
-   * store's job is to serve bytes, and the next store heals all the same.
-   */
-  void healAtStartup(@Observes StartupEvent started) {
-    try {
-      if (segmented() && !openSegmentRowExists()) {
-        healOpenSegment();
-      }
-    } catch (RuntimeException e) {
-      LOG.warn("Could not check the open blob segment at startup; the next store checks again", e);
-    }
-  }
-
-  /** {@link #healOpenSegment}, for a caller whose next step proves the outcome anyway. */
-  private void healQuietly() {
-    try {
-      healOpenSegment();
-    } catch (RuntimeException e) {
-      // Another process may have healed it meanwhile; the caller's retry is what tells.
-      LOG.warn("Could not restore the open blob segment; retrying the statement all the same", e);
-    }
-  }
-
-  /**
-   * Puts the {@code blob_segment} row back when it is missing (qits-2788). Without it every chunk
-   * insert reads a NULL segment and fails, so the store serves what it holds and stores nothing.
-   *
-   * <p><b>The highest partition, not a fresh one.</b> A roll creates the next partition and opens
-   * it in one transaction, and compaction never drops the open segment or a later one, so the
-   * highest {@code blob_chunk} list bound <em>is</em> the segment that was open. A drop is one
-   * statement, so there is no half-dropped partition to avoid. Only if none is left at all is
-   * {@code blob_chunk_1} created, exactly as the roll creates one, with the roll's lock order.
-   *
-   * <p><b>Once, across threads and replicas.</b> Under the roll's advisory lock, in one
-   * transaction that reads the table again first: a second healer waits for the first and then
-   * finds the row. The singleton key makes a second row impossible regardless, which the {@code on
-   * conflict} keeps from being an error.
-   *
-   * @return whether this call restored the row; false if it was there
-   */
-  boolean healOpenSegment() {
-    Integer healed =
-        db.inOwnTransaction(
-            "Failed to restore the open blob segment",
-            connection -> {
-              try (Statement sql = connection.createStatement()) {
-                sql.execute("set local lock_timeout = '" + LOCK_TIMEOUT + "'");
-                lockNamed(connection, ROLL_LOCK);
-                try (ResultSet row = sql.executeQuery("select 1 from blob_segment")) {
-                  if (row.next()) {
-                    return null;
-                  }
-                }
-                Integer highest = null;
-                try (ResultSet rows =
-                    sql.executeQuery(
-                        "select pg_get_expr(c.relpartbound, c.oid)"
-                            + " from pg_inherits i join pg_class c on c.oid = i.inhrelid"
-                            + " where i.inhparent = 'blob_chunk'::regclass")) {
-                  while (rows.next()) {
-                    Matcher bound = LIST_BOUND.matcher(String.valueOf(rows.getString(1)));
-                    if (bound.find()) {
-                      int segment = Integer.parseInt(bound.group(1));
-                      highest = highest == null ? segment : Math.max(highest, segment);
-                    }
-                  }
-                }
-                int open;
-                if (highest == null) {
-                  open = 1;
-                  String partition = PARTITION_PREFIX + open;
-                  sql.execute("lock table blob_content in share row exclusive mode");
-                  sql.execute("lock table only blob_chunk in share row exclusive mode");
-                  sql.execute("create table " + partition + " (like blob_chunk including all)");
-                  sql.execute(
-                      "alter table blob_chunk attach partition "
-                          + partition
-                          + " for values in ("
-                          + open
-                          + ")");
-                } else {
-                  open = highest;
-                }
-                try (PreparedStatement insert =
-                    connection.prepareStatement(
-                        "insert into blob_segment (segment) values (?)"
-                            + " on conflict (singleton) do nothing")) {
-                  insert.setInt(1, open);
-                  insert.executeUpdate();
-                }
-                return highest == null ? -open : open;
-              }
-            });
-    if (healed == null) {
-      return false;
-    }
-    if (healed < 0) {
-      LOG.warnf(
-          "blob_segment held no row and blob_chunk had no partition, so no chunk could be stored;"
-              + " created %s%d and opened it",
-          PARTITION_PREFIX,
-          -healed);
-    } else {
-      LOG.warnf(
-          "blob_segment held no row, so no chunk could be stored; reopened segment %d, the highest"
-              + " blob_chunk partition. Never truncate blob_segment: it is configuration, not cache",
-          healed);
-    }
-    return true;
   }
 
   private static boolean schemaMovedUnder(RuntimeException e, boolean asSegmented) {
@@ -445,41 +323,42 @@ class BlobSegments {
   /** The open segment and its partition's on-disk size. */
   record OpenSegment(int segment, long diskBytes) {}
 
-  /** The open segment; a missing {@code blob_segment} row is restored first, see {@link #healOpenSegment}. */
+  /** The open segment, derived from the catalog ({@link #OPEN_SEGMENT_SQL}). */
   OpenSegment openSegment() {
-    OpenSegment open = readOpenSegment();
-    if (open == null) {
-      healQuietly();
-      open = readOpenSegment();
-      if (open == null) {
-        throw new InternalServerErrorException(
-            "Failed to read the open blob segment", new SQLException("blob_segment holds no row"));
-      }
-    }
-    return open;
-  }
-
-  private OpenSegment readOpenSegment() {
     return db.autocommit(
         "Failed to read the open blob segment",
         connection -> {
           try (Statement select = connection.createStatement();
               ResultSet row =
                   select.executeQuery(
-                      "select segment, coalesce(pg_total_relation_size(to_regclass('"
+                      "select open.segment, coalesce(pg_total_relation_size(to_regclass('"
                           + PARTITION_PREFIX
-                          + "' || segment)), 0) from blob_segment")) {
-            if (!row.next()) {
-              return null;
+                          + "' || open.segment)), 0) from ("
+                          + OPEN_SEGMENT_SQL
+                          + ") open (segment)")) {
+            row.next();
+            int segment = row.getInt(1);
+            if (row.wasNull()) {
+              throw new SQLException("blob_chunk has no partition, so no segment is open");
             }
-            return new OpenSegment(row.getInt(1), row.getLong(2));
+            return new OpenSegment(segment, row.getLong(2));
           }
         });
   }
 
+  /** {@link #OPEN_SEGMENT_SQL} on a connection the caller holds, inside its transaction. */
+  private static Integer openSegmentOn(Connection connection) throws SQLException {
+    try (Statement select = connection.createStatement();
+        ResultSet row = select.executeQuery(OPEN_SEGMENT_SQL)) {
+      row.next();
+      int segment = row.getInt(1);
+      return row.wasNull() ? null : segment;
+    }
+  }
+
   /**
-   * Opens segment {@code from + 1}: creates its partition, attaches it, and moves {@code
-   * blob_segment} to it, in one transaction.
+   * Opens segment {@code from + 1}: creates its partition and attaches it, in one transaction. The
+   * attach is the whole of opening it — the open segment is the highest partition.
    *
    * <p><b>Create-then-attach, not {@code CREATE TABLE ... PARTITION OF}.</b> The latter takes an
    * ACCESS EXCLUSIVE lock on the parent, which would stall every blob read for the moment it runs;
@@ -492,13 +371,11 @@ class BlobSegments {
    * ATTACH does not conflict with a writer's lock on the parent, a chunk insert can take that lock —
    * and with it the parent's partition list — before the roll commits, then read the NEW open
    * segment after, and find no partition for it in the list it holds ("no partition of relation
-   * found for row"). Measured: nine such inserts in forty runs of the concurrency suite. Locking
-   * {@code blob_segment} closes it for a statement that reads that table while it is planned, but
-   * only incidentally for a writer that leaves the segment to the column default — a library older
-   * than qits-2248, mid-rollout — which evaluates {@code blob_open_segment()} during execution:
-   * whether its partition list is loaded before or after that is an executor detail (PostgreSQL 18
-   * loads it after, measured; nothing promises it). So the roll takes, before the attach and held
-   * to the commit:
+   * found for row"). Measured: nine such inserts in forty runs of the concurrency suite. A writer
+   * that leaves the segment to the column default evaluates {@code blob_open_segment()} during
+   * execution, and whether its partition list is loaded before or after that is an executor detail
+   * (PostgreSQL 18 loads it after, measured; nothing promises it). So the roll takes, before the
+   * attach and held to the commit:
    *
    * <ol>
    *   <li>SHARE ROW EXCLUSIVE on {@code blob_content} — what the attach's foreign-key clone needs
@@ -509,13 +386,22 @@ class BlobSegments {
    *       cascading deletes queue behind the roll, chunk reads do not notice it. A writer granted the
    *       lock after waiting processes the invalidations the roll's commit sent, so the partition list
    *       it routes against already holds the new partition, and its snapshot already sees the new
-   *       open segment;
-   *   <li>ACCESS EXCLUSIVE on {@code blob_segment}, so nothing reads the open number mid-roll.
+   *       open segment. A writer whose snapshot was taken before the commit reads the previous
+   *       number instead, whose partition is still there.
    * </ol>
+   *
+   * <p><b>The {@code blob_segment} row, while a consumer still has it</b> (qits-2791, expand
+   * phase): nothing here reads it any more, but a library older than qits-2791 does, in its
+   * insert's VALUES, and so does the qits-2248 {@code blob_open_segment()} default. A start-first
+   * deploy runs one such instance beside this one, so while the table exists the roll still moves
+   * the row forward in the same transaction. That way the older writer follows the roll rather than
+   * writing into a segment this library's compaction will drain and drop. It takes only the update's
+   * row lock, after the parent lock, in the order the older roll took them. Once the consumer has
+   * run {@code db/blobstore-derived-open-segment-upgrade.sql} there is no table and nothing to do.
    *
    * Writers pause for the few milliseconds a roll takes, once per segment-size of writes; reads never.
    *
-   * <p>Under a store-wide advisory lock, and only if {@code blob_segment} still says {@code from}:
+   * <p>Under a store-wide advisory lock, and only if the highest partition is still {@code from}:
    * every replica's promotes see the same full segment, and exactly one of them rolls.
    *
    * @return whether this call rolled; false if another process got there first
@@ -543,11 +429,9 @@ class BlobSegments {
                 // why every writer must queue behind the whole roll, and why readers need not.
                 sql.execute("lock table blob_content in share row exclusive mode");
                 sql.execute("lock table only blob_chunk in share row exclusive mode");
-                sql.execute("lock table blob_segment in access exclusive mode");
-                try (ResultSet row = sql.executeQuery("select segment from blob_segment")) {
-                  if (!row.next() || row.getInt(1) != from) {
-                    return false;
-                  }
+                Integer open = openSegmentOn(connection);
+                if (open == null || open != from) {
+                  return false;
                 }
                 sql.execute("create table " + partition + " (like blob_chunk including all)");
                 sql.execute(
@@ -556,7 +440,16 @@ class BlobSegments {
                         + " for values in ("
                         + next
                         + ")");
-                sql.execute("update blob_segment set segment = " + next);
+                boolean rowTable;
+                try (ResultSet row =
+                    sql.executeQuery("select to_regclass('blob_segment') is not null")) {
+                  row.next();
+                  rowTable = row.getBoolean(1);
+                }
+                if (rowTable) {
+                  // Expand phase only: for an older library beside this one, see the method comment.
+                  sql.execute("update blob_segment set segment = " + next);
+                }
                 beforeCommit.run();
                 return true;
               }
@@ -1404,7 +1297,9 @@ class BlobSegments {
               connection.prepareStatement(
                   "with copied as ("
                       + " insert into blob_chunk (content_id, seq, bytes, segment)"
-                      + " select content_id, seq, bytes, (select segment from blob_segment)"
+                      + " select content_id, seq, bytes, ("
+                      + OPEN_SEGMENT_SQL
+                      + ")"
                       + " from blob_chunk"
                       + " where content_id = ? and segment = ? and "
                       + seqFilter
@@ -1485,7 +1380,8 @@ class BlobSegments {
 
   /**
    * The blob tables' on-disk size — every partition of {@code blob_chunk} with its TOAST and index,
-   * plus {@code blob}, {@code blob_content} and {@code blob_segment} — and the whole database's.
+   * plus {@code blob}, {@code blob_content} and, on a consumer that still has it, {@code
+   * blob_segment} — and the whole database's.
    *
    * <p>{@code pg_partition_tree} of a plain table answers that table alone, so the same statement
    * measures an unsegmented store.
