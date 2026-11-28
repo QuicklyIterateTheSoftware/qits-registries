@@ -2,7 +2,9 @@ package eu.wohlben.qits.blobstore.control;
 
 import eu.wohlben.qits.blobstore.control.BlobCompaction.CompactionResult;
 import eu.wohlben.qits.blobstore.error.InternalServerErrorException;
+import io.quarkus.runtime.StartupEvent;
 import jakarta.enterprise.context.ApplicationScoped;
+import jakarta.enterprise.event.Observes;
 import jakarta.inject.Inject;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -210,6 +212,13 @@ class BlobSegments {
     try {
       insertOnce(contentId, seq, bytes, asSegmented);
     } catch (InternalServerErrorException e) {
+      if (asSegmented && noOpenSegmentIn(e)) {
+        // The row is gone (qits-2788: a cache truncate took it), so the open segment read NULL and
+        // no partition took the chunk. Put the row back and send the chunk again, once.
+        healQuietly();
+        insertOnce(contentId, seq, bytes, true);
+        return;
+      }
       if (!schemaMovedUnder(e, asSegmented)) {
         throw e;
       }
@@ -240,6 +249,151 @@ class BlobSegments {
           }
           return null;
         });
+  }
+
+  /**
+   * Whether a segmented insert failed because {@code blob_segment} holds no row: it failed the way a
+   * NULL segment fails — no partition for it, or the NOT NULL if routing let it through — and the
+   * table is empty now. Asked only on a failure, so the happy path pays nothing for it.
+   */
+  private boolean noOpenSegmentIn(RuntimeException e) {
+    if (!(e.getCause() instanceof SQLException sql)) {
+      return false;
+    }
+    String state = sql.getSQLState();
+    if (!CHECK_VIOLATION.equals(state) && !NOT_NULL_VIOLATION.equals(state)) {
+      return false;
+    }
+    try {
+      return !openSegmentRowExists();
+    } catch (RuntimeException unreadable) {
+      return false;
+    }
+  }
+
+  private boolean openSegmentRowExists() {
+    return db.autocommit(
+        "Failed to read the open blob segment",
+        connection -> {
+          try (Statement select = connection.createStatement();
+              ResultSet row = select.executeQuery("select exists (select 1 from blob_segment)")) {
+            row.next();
+            return row.getBoolean(1);
+          }
+        });
+  }
+
+  /**
+   * One check at boot: a store whose {@code blob_segment} row went missing while it was down heals
+   * before the first upload rather than on it. Never fatal, like the staging sweep beside it: the
+   * store's job is to serve bytes, and the next store heals all the same.
+   */
+  void healAtStartup(@Observes StartupEvent started) {
+    try {
+      if (segmented() && !openSegmentRowExists()) {
+        healOpenSegment();
+      }
+    } catch (RuntimeException e) {
+      LOG.warn("Could not check the open blob segment at startup; the next store checks again", e);
+    }
+  }
+
+  /** {@link #healOpenSegment}, for a caller whose next step proves the outcome anyway. */
+  private void healQuietly() {
+    try {
+      healOpenSegment();
+    } catch (RuntimeException e) {
+      // Another process may have healed it meanwhile; the caller's retry is what tells.
+      LOG.warn("Could not restore the open blob segment; retrying the statement all the same", e);
+    }
+  }
+
+  /**
+   * Puts the {@code blob_segment} row back when it is missing (qits-2788). Without it every chunk
+   * insert reads a NULL segment and fails, so the store serves what it holds and stores nothing.
+   *
+   * <p><b>The highest partition, not a fresh one.</b> A roll creates the next partition and opens
+   * it in one transaction, and compaction never drops the open segment or a later one, so the
+   * highest {@code blob_chunk} list bound <em>is</em> the segment that was open. A drop is one
+   * statement, so there is no half-dropped partition to avoid. Only if none is left at all is
+   * {@code blob_chunk_1} created, exactly as the roll creates one, with the roll's lock order.
+   *
+   * <p><b>Once, across threads and replicas.</b> Under the roll's advisory lock, in one
+   * transaction that reads the table again first: a second healer waits for the first and then
+   * finds the row. The singleton key makes a second row impossible regardless, which the {@code on
+   * conflict} keeps from being an error.
+   *
+   * @return whether this call restored the row; false if it was there
+   */
+  boolean healOpenSegment() {
+    Integer healed =
+        db.inOwnTransaction(
+            "Failed to restore the open blob segment",
+            connection -> {
+              try (Statement sql = connection.createStatement()) {
+                sql.execute("set local lock_timeout = '" + LOCK_TIMEOUT + "'");
+                lockNamed(connection, ROLL_LOCK);
+                try (ResultSet row = sql.executeQuery("select 1 from blob_segment")) {
+                  if (row.next()) {
+                    return null;
+                  }
+                }
+                Integer highest = null;
+                try (ResultSet rows =
+                    sql.executeQuery(
+                        "select pg_get_expr(c.relpartbound, c.oid)"
+                            + " from pg_inherits i join pg_class c on c.oid = i.inhrelid"
+                            + " where i.inhparent = 'blob_chunk'::regclass")) {
+                  while (rows.next()) {
+                    Matcher bound = LIST_BOUND.matcher(String.valueOf(rows.getString(1)));
+                    if (bound.find()) {
+                      int segment = Integer.parseInt(bound.group(1));
+                      highest = highest == null ? segment : Math.max(highest, segment);
+                    }
+                  }
+                }
+                int open;
+                if (highest == null) {
+                  open = 1;
+                  String partition = PARTITION_PREFIX + open;
+                  sql.execute("lock table blob_content in share row exclusive mode");
+                  sql.execute("lock table only blob_chunk in share row exclusive mode");
+                  sql.execute("create table " + partition + " (like blob_chunk including all)");
+                  sql.execute(
+                      "alter table blob_chunk attach partition "
+                          + partition
+                          + " for values in ("
+                          + open
+                          + ")");
+                } else {
+                  open = highest;
+                }
+                try (PreparedStatement insert =
+                    connection.prepareStatement(
+                        "insert into blob_segment (segment) values (?)"
+                            + " on conflict (singleton) do nothing")) {
+                  insert.setInt(1, open);
+                  insert.executeUpdate();
+                }
+                return highest == null ? -open : open;
+              }
+            });
+    if (healed == null) {
+      return false;
+    }
+    if (healed < 0) {
+      LOG.warnf(
+          "blob_segment held no row and blob_chunk had no partition, so no chunk could be stored;"
+              + " created %s%d and opened it",
+          PARTITION_PREFIX,
+          -healed);
+    } else {
+      LOG.warnf(
+          "blob_segment held no row, so no chunk could be stored; reopened segment %d, the highest"
+              + " blob_chunk partition. Never truncate blob_segment: it is configuration, not cache",
+          healed);
+    }
+    return true;
   }
 
   private static boolean schemaMovedUnder(RuntimeException e, boolean asSegmented) {
@@ -291,7 +445,21 @@ class BlobSegments {
   /** The open segment and its partition's on-disk size. */
   record OpenSegment(int segment, long diskBytes) {}
 
+  /** The open segment; a missing {@code blob_segment} row is restored first, see {@link #healOpenSegment}. */
   OpenSegment openSegment() {
+    OpenSegment open = readOpenSegment();
+    if (open == null) {
+      healQuietly();
+      open = readOpenSegment();
+      if (open == null) {
+        throw new InternalServerErrorException(
+            "Failed to read the open blob segment", new SQLException("blob_segment holds no row"));
+      }
+    }
+    return open;
+  }
+
+  private OpenSegment readOpenSegment() {
     return db.autocommit(
         "Failed to read the open blob segment",
         connection -> {
@@ -302,7 +470,7 @@ class BlobSegments {
                           + PARTITION_PREFIX
                           + "' || segment)), 0) from blob_segment")) {
             if (!row.next()) {
-              throw new SQLException("blob_segment holds no row");
+              return null;
             }
             return new OpenSegment(row.getInt(1), row.getLong(2));
           }
