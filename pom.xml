@@ -61,6 +61,11 @@
              CLASS retention, so `provided` below costs the format modules nothing at runtime. -->
         <qits.http-core.version>2026.1129.90331</qits.http-core.version>
         <qits.maven.repository.url>https://registry.qits.wohlben.eu/artifacts/maven/maven</qits.maven.repository.url>
+        <!-- The v7 id generator (qits-2910): Ids.newId() mints a time-ordered UUID. qits-arch-rules
+             (test scope) is this reactor's first use of IdRules, the shared ArchUnit rule that
+             refuses a bare UUID.randomUUID() outside an @RandomUuid method. -->
+        <qits.id-core.version>2026.1130.202517</qits.id-core.version>
+        <qits.arch-rules.version>2026.1130.202517</qits.arch-rules.version>
         <maven.compiler.release>25</maven.compiler.release>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
@@ -156,6 +161,20 @@
                 <artifactId>qits-http-core</artifactId>
                 <version>${qits.http-core.version}</version>
                 <scope>provided</scope>
+            </dependency>
+            <dependency>
+                <!-- Ids.newId() mints an upload session id (oci), an artifact record id and a
+                     staging content id (blobstore) — qits-2910. -->
+                <groupId>${project.groupId}</groupId>
+                <artifactId>qits-id-core</artifactId>
+                <version>${qits.id-core.version}</version>
+            </dependency>
+            <dependency>
+                <!-- IdRules, the platform's shared ArchUnit rule refusing UUID.randomUUID() outside
+                     an @RandomUuid method (qits-2910). Test scope at every declaration site. -->
+                <groupId>${project.groupId}</groupId>
+                <artifactId>qits-arch-rules</artifactId>
+                <version>${qits.arch-rules.version}</version>
             </dependency>
             <!-- The reactor's own module, so the format modules depend on it version-less. -->
             <dependency>

@@ -59,6 +59,18 @@
             <artifactId>quarkus-agroal</artifactId>
         </dependency>
         <dependency>
+            <!-- Ids.newId() mints an artifact record id and a staging content id (qits-2910). -->
+            <groupId>${project.groupId}</groupId>
+            <artifactId>qits-id-core</artifactId>
+        </dependency>
+        <dependency>
+            <!-- IdRules, the platform's shared ArchUnit rule refusing UUID.randomUUID() outside an
+                 @RandomUuid method (qits-2910). -->
+            <groupId>${project.groupId}</groupId>
+            <artifactId>qits-arch-rules</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
             <groupId>io.quarkus</groupId>
             <artifactId>quarkus-hibernate-orm-panache</artifactId>
         </dependency>

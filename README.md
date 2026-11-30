@@ -87,6 +87,10 @@ mappings. The blob tables have no entities — the store speaks plain JDBC — s
 reference DDL at `blobstore/src/main/resources/db/blobstore-tables.sql`, which each consumer copies
 into its own lineage.
 
+**New ids are UUIDv7**: mint them with `eu.wohlben.qits.id.Ids.newId()`; a SQL backfill that mints
+ids uses `uuidv7()`. `UUID.randomUUID()` only for secrets, nonces or kept prefixes, under
+`@RandomUuid` (qits-2910).
+
 ### Segments, and the one upgrade script (qits-2248)
 
 PostgreSQL never gives the space a delete frees back to the filesystem, so a store that reclaimed

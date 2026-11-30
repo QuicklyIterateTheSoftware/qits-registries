@@ -8,6 +8,7 @@ import eu.wohlben.qits.blobstore.error.BadRequestException;
 import eu.wohlben.qits.blobstore.error.InternalServerErrorException;
 import eu.wohlben.qits.blobstore.error.NotFoundException;
 import eu.wohlben.qits.blobstore.persistence.ArtifactRecordRepository;
+import eu.wohlben.qits.id.Ids;
 import io.quarkus.narayana.jta.QuarkusTransaction;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
@@ -19,7 +20,6 @@ import java.time.temporal.ChronoUnit;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.TreeSet;
-import java.util.UUID;
 
 /**
  * The upload and serve paths over {@link BlobStore} + the metadata rows. Upload streams the
@@ -104,7 +104,7 @@ public class BlobService {
     metadata.put(MetadataKeys.CREATED_AT, now.toString());
 
     ArtifactRecord record = new ArtifactRecord();
-    record.id = UUID.randomUUID().toString();
+    record.id = Ids.newId().toString();
     record.repository = repoName;
     record.blobId = staged.sha256();
     record.mediatype = mediatype;

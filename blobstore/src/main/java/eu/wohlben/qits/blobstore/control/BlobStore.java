@@ -3,6 +3,7 @@ package eu.wohlben.qits.blobstore.control;
 import eu.wohlben.qits.blobstore.error.InternalServerErrorException;
 import eu.wohlben.qits.blobstore.error.NotFoundException;
 import eu.wohlben.qits.blobstore.error.PayloadTooLargeException;
+import eu.wohlben.qits.id.Ids;
 import io.quarkus.runtime.StartupEvent;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.event.Observes;
@@ -543,7 +544,7 @@ public class BlobStore {
 
   /** A fresh {@code STAGING} content id, registered so the sweep leaves it alone. */
   private StagingChunks beginStaging() {
-    UUID contentId = UUID.randomUUID();
+    UUID contentId = Ids.newId();
     openStages.add(contentId);
     db.autocommit(
         "Failed to open blob staging",

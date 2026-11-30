@@ -3,6 +3,7 @@ package eu.wohlben.qits.registry;
 import eu.wohlben.qits.blobstore.control.BlobStore;
 import eu.wohlben.qits.artifacts.error.OciCode;
 import eu.wohlben.qits.artifacts.error.OciException;
+import eu.wohlben.qits.id.Ids;
 import jakarta.annotation.PreDestroy;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
@@ -83,7 +84,7 @@ public class OciUploadSessions {
   /** Opens a session, sweeping anything that has expired first. */
   public Session open() {
     sweep();
-    UUID id = UUID.randomUUID();
+    UUID id = Ids.newId();
     Session session = new Session(id, blobStore.stageIncremental());
     sessions.put(id, session);
     return session;
