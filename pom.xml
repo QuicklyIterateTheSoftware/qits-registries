@@ -64,7 +64,7 @@
         <!-- The v7 id generator (qits-2910): Ids.newId() mints a time-ordered UUID. qits-arch-rules
              (test scope) is this reactor's first use of IdRules, the shared ArchUnit rule that
              refuses a bare UUID.randomUUID() outside an @RandomUuid method. -->
-        <qits.id-core.version>2026.1130.202517</qits.id-core.version>
+        <qits.id-core.version>2026.1130.221817</qits.id-core.version>
         <qits.arch-rules.version>2026.1130.202517</qits.arch-rules.version>
         <maven.compiler.release>25</maven.compiler.release>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
