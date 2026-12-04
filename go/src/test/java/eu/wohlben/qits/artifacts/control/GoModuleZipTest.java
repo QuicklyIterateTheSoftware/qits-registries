@@ -111,7 +111,7 @@ class GoModuleZipTest {
 
   @Test
   void goSizeLimitsApply() {
-    GoModuleZip.Limits small = new GoModuleZip.Limits(1000, 10, 20);
+    GoModuleZip.Limits small = new GoModuleZip.Limits(1000, 10, 20, GoModuleZip.MAX_CENTRAL_DIRECTORY);
     byte[] goMod = TinyModule.zip(Map.of(PREFIX + "go.mod", bytes("module " + MODULE + "\n")));
     assertRefused(goMod, small, "go.mod is larger");
     byte[] license = TinyModule.zip(Map.of(PREFIX + "LICENSE", bytes("x".repeat(21))));

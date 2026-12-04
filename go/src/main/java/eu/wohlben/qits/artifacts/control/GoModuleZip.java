@@ -75,9 +75,22 @@ public final class GoModuleZip {
   private GoModuleZip() {}
 
   /** Go's three size limits. Tests pass small ones; production uses {@link #GO}. */
-  public record Limits(long maxZipFile, long maxGoMod, long maxLicense) {}
+  public record Limits(
+      long maxZipFile, long maxGoMod, long maxLicense, long maxCentralDirectory) {}
 
-  public static final Limits GO = new Limits(MAX_ZIP_FILE, MAX_GO_MOD, MAX_LICENSE);
+  /**
+   * The largest central directory this reads into memory: 64 MiB.
+   *
+   * <p>Go bounds a module zip's size, not its entry count, so this is a number of our own. A
+   * central entry is 46 bytes plus its name, and every name here starts with the {@code
+   * <module>@<version>/} prefix, so 64 MiB holds well over half a million entries — far past any
+   * real module (the largest on proxy.golang.org hold tens of thousands of files) — while one
+   * publish can never make this allocate more than that.
+   */
+  public static final long MAX_CENTRAL_DIRECTORY = 64L << 20;
+
+  public static final Limits GO =
+      new Limits(MAX_ZIP_FILE, MAX_GO_MOD, MAX_LICENSE, MAX_CENTRAL_DIRECTORY);
 
   /** What a valid zip told us: its root go.mod, or null when it has none. */
   public record Checked(byte[] goMod) {}
@@ -104,7 +117,7 @@ public final class GoModuleZip {
       if (zipSize > limits.maxZipFile()) {
         throw bad("the zip is larger than " + limits.maxZipFile() + " bytes");
       }
-      List<Entry> entries = centralDirectory(zip);
+      List<Entry> entries = centralDirectory(zip, limits.maxCentralDirectory());
       String prefix = modulePath + "@" + version + "/";
       checkNames(entries, prefix, limits);
       checkLocalHeaders(zip, entries);
@@ -256,7 +269,16 @@ public final class GoModuleZip {
 
   // --- the central directory --------------------------------------------------------------------
 
-  private static List<Entry> centralDirectory(SeekableByteChannel zip) throws IOException {
+  /**
+   * Reads the central directory.
+   *
+   * <p><b>Every bound on a value taken from the zip is written as a subtraction</b> ({@code
+   * offset <= end && size <= end - offset}), never as a sum: zip64 fields are 64-bit, and {@code
+   * offset + size} can overflow to a negative number that passes a {@code > end} check. And nothing
+   * is allocated from a declared size until that size is checked against what the blob holds.
+   */
+  private static List<Entry> centralDirectory(SeekableByteChannel zip, long maxCentralDirectory)
+      throws IOException {
     long size = zip.size();
     if (size < 22) {
       throw bad("no end of central directory record");
@@ -288,7 +310,7 @@ public final class GoModuleZip {
         throw bad("a zip64 zip with no zip64 locator");
       }
       long recordAt = locator.getLong(8);
-      if (recordAt < 0 || recordAt + 56 > eocdPosition) {
+      if (recordAt < 0 || recordAt > eocdPosition - 56) {
         throw bad("the zip64 end record lies outside the zip");
       }
       ByteBuffer record = read(zip, recordAt, 56);
@@ -300,15 +322,18 @@ public final class GoModuleZip {
       cdOffset = record.getLong(48);
       eocdPosition = recordAt;
     }
-    if (cdOffset < 0 || cdSize < 0 || cdOffset + cdSize > eocdPosition || cdSize > Integer.MAX_VALUE) {
+    if (cdOffset < 0 || cdSize < 0 || cdOffset > eocdPosition || cdSize > eocdPosition - cdOffset) {
       throw bad("the central directory lies outside the zip");
     }
-    if (count > cdSize / 46) {
+    if (cdSize > maxCentralDirectory) {
+      throw bad("the central directory is larger than " + maxCentralDirectory + " bytes");
+    }
+    if (count < 0 || count > cdSize / 46) {
       throw bad("the central directory claims more entries than it can hold");
     }
 
     ByteBuffer cd = read(zip, cdOffset, (int) cdSize);
-    List<Entry> entries = new ArrayList<>((int) count);
+    List<Entry> entries = new ArrayList<>();
     int at = 0;
     for (long n = 0; n < count; n++) {
       if (at + 46 > cd.limit() || cd.getInt(at) != CENTRAL_SIG) {
@@ -335,6 +360,9 @@ public final class GoModuleZip {
         compressed = zip64[1] >= 0 ? zip64[1] : compressed;
         localOffset = zip64[2] >= 0 ? zip64[2] : localOffset;
       }
+      if (uncompressed < 0 || compressed < 0 || localOffset < 0) {
+        throw bad("entry '" + name + "' declares a negative size or offset");
+      }
       entries.add(new Entry(name, flags, method, crc, compressed, uncompressed, localOffset));
       at = next;
     }
@@ -352,6 +380,9 @@ public final class GoModuleZip {
     while (at + 4 <= start + length) {
       int id = Short.toUnsignedInt(cd.getShort(at));
       int dataLength = Short.toUnsignedInt(cd.getShort(at + 2));
+      if (dataLength > start + length - (at + 4)) {
+        throw bad("entry '" + name + "' has an extra field that runs past its end");
+      }
       if (id == 0x0001) {
         long[] values = {-1, -1, -1};
         int field = at + 4;
@@ -392,7 +423,8 @@ public final class GoModuleZip {
 
   /** Reads and checks one local header; returns where its data starts. */
   private static long localDataOffset(SeekableByteChannel zip, Entry entry) throws IOException {
-    if (entry.localOffset() < 0 || entry.localOffset() + 30 > zip.size()) {
+    long size = zip.size();
+    if (entry.localOffset() < 0 || size < 30 || entry.localOffset() > size - 30) {
       throw bad("entry '" + entry.name() + "' has a local header outside the zip");
     }
     ByteBuffer header = read(zip, entry.localOffset(), 30);
@@ -406,8 +438,12 @@ public final class GoModuleZip {
     long uncompressed = Integer.toUnsignedLong(header.getInt(22));
     int nameLength = Short.toUnsignedInt(header.getShort(26));
     int extraLength = Short.toUnsignedInt(header.getShort(28));
+    long nameAt = entry.localOffset() + 30; // cannot overflow: localOffset <= size - 30
+    if (nameLength + (long) extraLength > size - nameAt) {
+      throw bad("entry '" + entry.name() + "' has a local header that runs past the zip");
+    }
     byte[] localName = new byte[nameLength];
-    read(zip, entry.localOffset() + 30, nameLength).get(localName);
+    read(zip, nameAt, nameLength).get(localName);
     if (!Arrays.equals(localName, entry.name().getBytes(StandardCharsets.UTF_8))) {
       throw bad("entry '" + entry.name() + "' has a different name in its local header");
     }
@@ -422,8 +458,8 @@ public final class GoModuleZip {
         throw bad("entry '" + entry.name() + "' has different sizes or CRC in its local header");
       }
     }
-    long dataStart = entry.localOffset() + 30 + nameLength + extraLength;
-    if (dataStart + entry.compressedSize() > zip.size()) {
+    long dataStart = nameAt + nameLength + extraLength; // <= size, checked above
+    if (entry.compressedSize() < 0 || entry.compressedSize() > size - dataStart) {
       throw bad("entry '" + entry.name() + "' has data past the end of the zip");
     }
     return dataStart;
@@ -451,7 +487,10 @@ public final class GoModuleZip {
       byte[] buffer = new byte[65536];
       long total = 0;
       int n;
-      while ((n = in.read(buffer, 0, (int) Math.min(buffer.length, entry.size() - total + 1))) > 0) {
+      // At most one byte past the declared size. Written so that no sum can overflow: total never
+      // passes entry.size(), which is checked non-negative at parse.
+      while ((n = in.read(buffer, 0, (int) Math.min(buffer.length - 1, entry.size() - total) + 1))
+          > 0) {
         total += n;
         if (total > entry.size()) {
           throw bad("entry '" + entry.name() + "' holds more than its declared size");
@@ -476,6 +515,11 @@ public final class GoModuleZip {
 
   private static ByteBuffer read(SeekableByteChannel zip, long position, int length)
       throws IOException {
+    // The one place this class allocates for zip bytes: never more than the blob still holds.
+    long size = zip.size();
+    if (position < 0 || length < 0 || position > size || length > size - position) {
+      throw bad("a read past the end of the zip");
+    }
     ByteBuffer buffer = ByteBuffer.allocate(length).order(ByteOrder.LITTLE_ENDIAN);
     zip.position(position);
     while (buffer.hasRemaining()) {
