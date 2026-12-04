@@ -5,3 +5,4 @@ artifacts:
   - { type: maven, name: "eu.wohlben.qits:qits-registries-npm", path: npm, sbom: npm/target/sbom.json, link: [qits-blobstore, qits-registries-common] }
   - { type: maven, name: "eu.wohlben.qits:qits-registries-maven", path: maven, sbom: maven/target/sbom.json, link: [qits-blobstore, qits-registries-common] }
   - { type: maven, name: "eu.wohlben.qits:qits-registries-oci", path: oci, sbom: oci/target/sbom.json, link: [qits-blobstore, qits-registries-common] }
+  - { type: maven, name: "eu.wohlben.qits:qits-registries-go", path: go, sbom: go/target/sbom.json, link: [qits-blobstore, qits-registries-common] }

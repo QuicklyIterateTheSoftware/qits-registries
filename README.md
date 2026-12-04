@@ -1,7 +1,7 @@
 # qits-registries-javalib
 
-The platform's **byte plane**: the content-addressed blob store, and the npm, maven and OCI
-registry protocols written over it. Five library jars, one reactor, one version.
+The platform's **byte plane**: the content-addressed blob store, and the npm, maven, OCI and Go
+registry protocols written over it. Six library jars, one reactor, one version.
 
 Both halves came out of `qits-platform-artifacts` (phase 1 of `byte-plane-split-plan.md`) — the
 store into a repository of its own, the formats into this one. **The store merged back in on
@@ -18,14 +18,41 @@ one component again.
 | `npm` | `qits-registries-npm` | the npm registry, both sides: hosted publish and pull-through cache. |
 | `maven` | `qits-registries-maven` | the maven repository, both sides. |
 | `oci` | `qits-registries-oci` | the OCI Distribution registry, both sides. Routes mount at the host root (`/v2`). |
+| `go` | `qits-registries-go` | the Go module proxy (GOPROXY protocol), both sides, plus a checksum database pass-through. |
 
 **One module per format, and each carries BOTH sides** — hosted and pull-through cache. A consuming
 service wires only the repository types it owns: `qits-mirror-platform-service` takes the
 proxy/mirror types, `qits-artifacts-service` the hosted ones. The two sides share a table in all
-three (`npm_version`, `maven_artifact`, `oci_manifest`) and are told apart by the repository row's
-type, so splitting them would cut every format down the middle.
+four (`npm_version`, `maven_artifact`, `oci_manifest`, `go_module_file`) and are told apart by
+the repository row's type, so splitting them would cut every format down the middle.
 
 `blobstore` is first in the reactor: every other module writes through it.
+
+### The Go module proxy
+
+`GOPROXY=https://<host>/artifacts/go/<repository>`. Two types, one table (`go_module_file`, one
+row per `.info`, `.mod` or `.zip` of a version), the maven split:
+
+- **`go-modules`** (hosted). A version is published by PUTs of its `.mod` and `.zip` (and
+  optionally `.info`) to the paths it is read from, and is visible once `.mod` and `.zip` are both
+  stored. Checked on the way in: canonical semver (no leading zeros, so calver `2026.1204.81632` is
+  `v0.20261204.81632`), the major version against a `/vN` path suffix, the zip's
+  `<module>@<version>/` layout, the `.mod`'s module directive, the zip's go.mod against the `.mod`,
+  and the `.info`'s version. Every file is immutable. `@v/list`, `@latest` and a missing `.info`
+  are derived from the rows. A miss is a `404`, so a GOPROXY list falls through.
+- **`go-proxy`** (pull-through cache, default `https://proxy.golang.org`). Version files are cached
+  forever; `@v/list` and `@latest` are cached on a TTL in `go_proxy_document`, revalidated, and
+  served stale through an outage. Upstream's `404`/`410` pass through as themselves.
+  `/sumdb/sum.golang.org/...` is passed through to `https://sum.golang.org` unchanged and not
+  cached.
+
+**`qits.artifacts.go.internal-module-prefix`** is the platform's module prefix,
+`qits.<QITS_DOMAIN>`. It holds the platform domain, so this library never names it: the consuming
+service sets it from the domain the platform was bootstrapped with. Set, a hosted repository takes
+only modules under it, and a proxy never asks upstream for one of them.
+
+The consuming service adds the two types to its `ck_artifact_repository_type` and creates
+`go_module_file` and `go_proxy_document` from the entities, as for the other formats.
 
 ### A pull-through cache holds nothing it cannot get again
 

@@ -42,13 +42,14 @@
 
     <modules>
         <!-- `blobstore` first: the store every other module writes through. Then `common`, which
-             holds what two formats need and neither owns. The three format modules are siblings and
-             depend on each other not at all. -->
+             holds what two formats need and neither owns. The format modules are siblings and depend on
+             each other not at all. -->
         <module>blobstore</module>
         <module>common</module>
         <module>npm</module>
         <module>maven</module>
         <module>oci</module>
+        <module>go</module>
     </modules>
 
     <properties>
