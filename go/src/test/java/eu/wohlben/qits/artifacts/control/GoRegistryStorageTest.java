@@ -13,6 +13,13 @@ import eu.wohlben.qits.blobstore.control.ArtifactRepositoryService;
 import io.quarkus.test.junit.QuarkusTest;
 import jakarta.inject.Inject;
 import java.time.Instant;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -29,6 +36,7 @@ class GoRegistryStorageTest extends ArtifactsTestSupport {
   private static final String VERSION = "v0.20261204.81632";
   private static final String BLOB_A = "a".repeat(64);
   private static final String BLOB_B = "b".repeat(64);
+  private static final GoRegistryService.UnderLock NONE = () -> {};
 
   @Inject GoRegistryService go;
   @Inject GoRegistryCollection collection;
@@ -42,20 +50,84 @@ class GoRegistryStorageTest extends ArtifactsTestSupport {
 
   @Test
   void aRepublishOfTheSameBytesIsANoOpAndOfOtherBytesARefusal() {
-    assertTrue(go.publish(HOSTED, MODULE, VERSION, GoModuleFile.MOD, BLOB_A, 10));
-    assertFalse(go.publish(HOSTED, MODULE, VERSION, GoModuleFile.MOD, BLOB_A, 10));
+    assertTrue(go.publish(HOSTED, MODULE, VERSION, GoModuleFile.MOD, BLOB_A, 10, null, NONE));
+    assertFalse(go.publish(HOSTED, MODULE, VERSION, GoModuleFile.MOD, BLOB_A, 10, null, NONE));
     GoException refused =
         assertThrows(
             GoException.class,
-            () -> go.publish(HOSTED, MODULE, VERSION, GoModuleFile.MOD, BLOB_B, 10));
+            () -> go.publish(HOSTED, MODULE, VERSION, GoModuleFile.MOD, BLOB_B, 10, null, NONE));
     assertEquals(403, refused.statusCode());
   }
 
   @Test
+  void publishesOfOneVersionAreSerialized() throws Exception {
+    // The first publish holds the version lock while its check runs; the second starts inside that
+    // window. Serialized, the second's check runs after the first committed and sees its .mod.
+    // Unserialized, it would run at once and see nothing — the race the lock closes.
+    CountDownLatch inside = new CountDownLatch(1);
+    AtomicBoolean secondSawMod = new AtomicBoolean();
+    AtomicLong secondCheckedAt = new AtomicLong();
+    AtomicLong firstDoneAt = new AtomicLong();
+    ExecutorService pool = Executors.newFixedThreadPool(2);
+    try {
+      Future<Boolean> first =
+          pool.submit(
+              () -> {
+                boolean stored =
+                    go.publish(HOSTED, MODULE, VERSION, GoModuleFile.MOD, BLOB_A, 10, null,
+                        () -> {
+                          inside.countDown();
+                          sleep(600);
+                        });
+                firstDoneAt.set(System.nanoTime());
+                return stored;
+              });
+      assertTrue(inside.await(10, TimeUnit.SECONDS));
+      Future<Boolean> second =
+          pool.submit(
+              () ->
+                  go.publish(HOSTED, MODULE, VERSION, GoModuleFile.ZIP, BLOB_B, 20, null,
+                      () -> {
+                        secondCheckedAt.set(System.nanoTime());
+                        secondSawMod.set(
+                            go.findFile(HOSTED, MODULE, VERSION, GoModuleFile.MOD).isPresent());
+                      }));
+      assertTrue(first.get(30, TimeUnit.SECONDS));
+      assertTrue(second.get(30, TimeUnit.SECONDS));
+    } finally {
+      pool.shutdownNow();
+    }
+    assertTrue(secondSawMod.get(), "the second publish waited for the first and saw its .mod");
+    assertTrue(secondCheckedAt.get() >= firstDoneAt.get() - 50_000_000L, "it ran after the first");
+  }
+
+  @Test
+  void aFailedCheckUnderTheLockWritesNothing() {
+    GoException refused =
+        assertThrows(
+            GoException.class,
+            () ->
+                go.publish(HOSTED, MODULE, VERSION, GoModuleFile.ZIP, BLOB_A, 10, null,
+                    () -> {
+                      throw new GoException(400, "mismatch");
+                    }));
+    assertEquals(400, refused.statusCode());
+    assertTrue(go.findFile(HOSTED, MODULE, VERSION, GoModuleFile.ZIP).isEmpty());
+  }
+
+  private static void sleep(long millis) {
+    try {
+      Thread.sleep(millis);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
+  }
+
+  @Test
   void collectingAVersionRemovesAllItsFiles() {
-    go.publish(HOSTED, MODULE, VERSION, GoModuleFile.MOD, BLOB_A, 10);
-    go.publish(HOSTED, MODULE, VERSION, GoModuleFile.ZIP, BLOB_B, 20);
-    go.publish(HOSTED, MODULE, "v1.0.0", GoModuleFile.MOD, BLOB_A, 10);
+    go.publish(HOSTED, MODULE, VERSION, GoModuleFile.MOD, BLOB_A, 10, null, NONE);
+    go.publish(HOSTED, MODULE, VERSION, GoModuleFile.ZIP, BLOB_B, 20, null, NONE);
+    go.publish(HOSTED, MODULE, "v1.0.0", GoModuleFile.MOD, BLOB_A, 10, null, NONE);
 
     collection.collect(HOSTED, MODULE, VERSION);
 
@@ -68,7 +140,7 @@ class GoRegistryStorageTest extends ArtifactsTestSupport {
     go.recordProxiedFile(PROXY, MODULE, VERSION, GoModuleFile.ZIP, BLOB_A, 10);
     go.recordProxiedFile(PROXY, MODULE, VERSION, GoModuleFile.ZIP, BLOB_A, 10); // a concurrent pull
     go.storeProxyDocument(PROXY, MODULE, GoProxyDocument.LIST, VERSION + "\n", null, null, Instant.now());
-    go.publish(HOSTED, MODULE, VERSION, GoModuleFile.ZIP, BLOB_A, 10);
+    go.publish(HOSTED, MODULE, VERSION, GoModuleFile.ZIP, BLOB_A, 10, null, NONE);
 
     collection.evictProxiedFile(PROXY, MODULE, VERSION, GoModuleFile.ZIP);
     collection.evictProxiedDocument(PROXY, MODULE, GoProxyDocument.LIST);
@@ -86,7 +158,7 @@ class GoRegistryStorageTest extends ArtifactsTestSupport {
 
   @Test
   void aReadRecordsAnAccess() {
-    go.publish(HOSTED, MODULE, VERSION, GoModuleFile.ZIP, BLOB_A, 10);
+    go.publish(HOSTED, MODULE, VERSION, GoModuleFile.ZIP, BLOB_A, 10, null, NONE);
     go.touchFile(HOSTED, MODULE, VERSION, GoModuleFile.ZIP);
     Object[] row = goFiles.listAll(HOSTED).getFirst();
     assertNotNull(row[3], "accessed_at");

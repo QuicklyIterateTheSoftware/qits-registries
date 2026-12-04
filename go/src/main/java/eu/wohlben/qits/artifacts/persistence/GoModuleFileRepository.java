@@ -31,6 +31,7 @@ public class GoModuleFileRepository implements PanacheRepositoryBase<GoModuleFil
       String kind,
       String blobId,
       long sizeBytes,
+      String goModSha256,
       Instant createdAt) {
     GoModuleFile row = new GoModuleFile();
     row.repository = repository;
@@ -39,6 +40,7 @@ public class GoModuleFileRepository implements PanacheRepositoryBase<GoModuleFil
     row.kind = kind;
     row.blobId = blobId;
     row.sizeBytes = sizeBytes;
+    row.goModSha256 = goModSha256;
     row.createdAt = createdAt;
     persist(row);
     flush();

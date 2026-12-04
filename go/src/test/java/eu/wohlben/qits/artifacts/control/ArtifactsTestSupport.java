@@ -1,6 +1,7 @@
 package eu.wohlben.qits.artifacts.control;
 
 import eu.wohlben.qits.artifacts.persistence.GoModuleFileRepository;
+import eu.wohlben.qits.artifacts.persistence.GoModuleVersionRepository;
 import eu.wohlben.qits.artifacts.persistence.GoProxyDocumentRepository;
 import eu.wohlben.qits.blobstore.persistence.ArtifactRecordRepository;
 import eu.wohlben.qits.blobstore.persistence.ArtifactRepositoryRepository;
@@ -27,6 +28,8 @@ abstract class ArtifactsTestSupport {
 
   @Inject GoProxyDocumentRepository goDocuments;
 
+  @Inject GoModuleVersionRepository goVersions;
+
   @Inject
   @DataSource("blobs")
   AgroalDataSource blobs;
@@ -38,6 +41,7 @@ abstract class ArtifactsTestSupport {
             () -> {
               goFiles.deleteAll();
               goDocuments.deleteAll();
+              goVersions.deleteAll();
               records.deleteAll();
               repositories.deleteAll();
             });

@@ -56,6 +56,15 @@ public class GoModuleFile extends PanacheEntityBase {
   @Column(name = "created_at", nullable = false)
   public Instant createdAt;
 
+  /**
+   * On a {@code zip} row: the sha256 of the zip's root go.mod, or null when it has none. A {@code
+   * mod} row's {@link #blobId} is the sha256 of its bytes, so "the zip's go.mod equals the .mod" is
+   * a comparison of two columns — which is what lets a publish check it under the version lock
+   * without reading a blob.
+   */
+  @Column(name = "go_mod_sha256", length = 64)
+  public String goModSha256;
+
   /** When a GET last served this file, coalesced to once an hour; null means never read. */
   @Column(name = "accessed_at")
   public Instant accessedAt;

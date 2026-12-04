@@ -206,6 +206,9 @@ public class GoUpstream {
    * upstream resolves. Passed through, never cached.
    */
   public byte[] queryInfo(String modulePath, String escapedQuery) {
+    if (!GoUpstreamPaths.isValidQuery(escapedQuery)) {
+      throw new GoException(404, "invalid version query " + escapedQuery);
+    }
     String path = GoModulePath.escape(modulePath) + "/@v/" + escapedQuery + ".info";
     Passed passed = get(upstream, path, "upstream go proxy");
     if (passed.status() == 200) {
@@ -220,9 +223,13 @@ public class GoUpstream {
 
   /**
    * One checksum database request, passed through unchanged: same path, same status, same body.
+   * Only the protocol's own forms are forwarded ({@link GoUpstreamPaths#isSumdbPath}).
    * Not cached: the go command checks every answer against the database's signed tree head itself.
    */
   public Passed sumdb(String rest) {
+    if (!GoUpstreamPaths.isSumdbPath(rest)) {
+      throw new GoException(404, "not a checksum database request: " + rest);
+    }
     return get(sumdbUpstream, rest, "checksum database");
   }
 
@@ -279,9 +286,13 @@ public class GoUpstream {
     return message.isEmpty() ? "not found upstream: " + path : message;
   }
 
+  /** Every upstream URL goes through here: encoded per segment, and kept under its base. */
   private static URI uri(String base, String path) {
-    String trimmed = base.endsWith("/") ? base.substring(0, base.length() - 1) : base;
-    return URI.create(trimmed + "/" + path);
+    try {
+      return GoUpstreamPaths.under(base, path);
+    } catch (IllegalArgumentException refused) {
+      throw new GoException(404, "not a path this proxy forwards: " + path);
+    }
   }
 
   private static String etagOf(HttpResponse<?> response) {

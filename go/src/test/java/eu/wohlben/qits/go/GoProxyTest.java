@@ -16,6 +16,7 @@ import java.net.URI;
 import java.net.URL;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.BeforeEach;
@@ -173,6 +174,29 @@ class GoProxyTest {
       assertEquals(
           2, StubGoProxy.INSTANCE.requests("sumdb-upstream/" + lookup),
           "passed through each time, never cached");
+    }
+  }
+
+  @Test
+  void queriesAndChecksumPathsOutsideTheProtocolNeverLeave() {
+    String module = "example.com/" + name("refused");
+    try (GoClient go = client()) {
+      for (String query : List.of("a..b", ".hidden", "-flag", "a%3Fb", "a%2Fb", "a%23b", "a%00b")) {
+        HttpResponse<String> refused = go.getText(PROXY, module + "/@v/" + query + ".info");
+        assertEquals(404, refused.statusCode(), query + ": " + refused.body());
+      }
+      for (String rest : List.of(
+          "admin",
+          "lookup/golang.org/x/mod@master",
+          "lookup/golang.org/x/mod",
+          "tile/8/0/00",
+          "tile/8/0/000/extra",
+          "latest%3Fx=1",
+          "lookup/..%2F..%2Fetc@v1.0.0")) {
+        HttpResponse<String> refused = go.getText(PROXY, "sumdb/sum.golang.org/" + rest);
+        assertEquals(404, refused.statusCode(), rest + ": " + refused.body());
+      }
+      assertEquals(0, StubGoProxy.INSTANCE.totalRequests(), "nothing reached upstream");
     }
   }
 

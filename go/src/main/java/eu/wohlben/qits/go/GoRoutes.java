@@ -28,6 +28,10 @@ import jakarta.enterprise.event.Observes;
 import jakarta.inject.Inject;
 import java.io.IOException;
 import java.io.InputStream;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
+import java.nio.channels.SeekableByteChannel;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
@@ -394,6 +398,11 @@ public class GoRoutes {
    * module; a {@code .zip} has the {@code <module>@<version>/} layout, and its go.mod (if any) is
    * the published {@code .mod}; an {@code .info} names its version. A refused file leaves no row;
    * its staged blob is unreferenced and the blob sweep collects it.
+   *
+   * <p>The zip is checked from its central directory, as the go command reads it ({@link
+   * GoModuleZip}). The cross-file check runs under the version's lock ({@link
+   * GoRegistryService#publish}), so a {@code .mod} and a {@code .zip} PUT at the same time cannot
+   * both miss each other.
    */
   private void publish(RoutingContext rc) {
     String repository = rc.pathParam("repository");
@@ -442,13 +451,41 @@ public class GoRoutes {
     }
     blobStore.promote(staged);
 
+    // The file's own checks first, OUTSIDE the version lock: a zip check reads and inflates the
+    // whole zip. Only the cross-file check runs under the lock, where it cannot be raced.
+    // Under the lock only rows are compared, never blobs: a .mod row's blob id is the sha256 of
+    // its bytes, and a .zip row records the sha256 of its go.mod.
+    String goModSha256 = null;
+    GoRegistryService.UnderLock crossCheck;
     switch (kind) {
-      case GoModuleFile.MOD -> checkMod(repository, module, version, staged.sha256());
-      case GoModuleFile.ZIP -> checkZip(repository, module, version, staged.sha256());
-      default -> checkInfo(version, staged.sha256());
+      case GoModuleFile.MOD -> {
+        checkMod(module, staged.sha256());
+        String modSha256 = staged.sha256();
+        crossCheck =
+            () ->
+                registry
+                    .findFile(repository, module, version, GoModuleFile.ZIP)
+                    .ifPresent(zip -> requireSameGoMod(modSha256, zip.goModSha256()));
+      }
+      case GoModuleFile.ZIP -> {
+        byte[] goMod = checkZip(module, version, staged.sha256());
+        goModSha256 = goMod == null ? null : sha256(goMod);
+        String inZip = goModSha256;
+        crossCheck =
+            () ->
+                registry
+                    .findFile(repository, module, version, GoModuleFile.MOD)
+                    .ifPresent(mod -> requireSameGoMod(mod.blobId(), inZip));
+      }
+      default -> {
+        checkInfo(version, staged.sha256());
+        crossCheck = () -> {};
+      }
     }
 
-    registry.publish(repository, module, version, kind, staged.sha256(), staged.size());
+    registry.publish(
+        repository, module, version, kind, staged.sha256(), staged.size(), goModSha256,
+        crossCheck);
 
     if (contentHash != null && GoModuleFile.ZIP.equals(kind)) {
       contentHashLedger.record("go", repository, module, version, contentHash);
@@ -464,44 +501,38 @@ public class GoRoutes {
     };
   }
 
-  private void checkMod(String repository, String module, String version, String blobId) {
-    byte[] mod = readBlob(blobId);
-    String declared = GoModuleZip.moduleDirective(mod);
+  /** The .mod names its own module. */
+  private void checkMod(String module, String blobId) {
+    String declared = GoModuleZip.moduleDirective(readBlob(blobId));
     if (!module.equals(declared)) {
-      throw new GoException(
-          400, "the .mod declares module " + declared + ", not " + module);
-    }
-    Optional<GoRegistryService.StoredFile> zip =
-        registry.findFile(repository, module, version, GoModuleFile.ZIP);
-    if (zip.isPresent()) {
-      byte[] inZip;
-      try (InputStream in = blobStore.open(zip.get().blobId())) {
-        inZip = GoModuleZip.check(in, module, version).goMod();
-      } catch (IOException e) {
-        throw new GoException(500, "could not read the stored zip: " + e.getMessage());
-      }
-      requireSameGoMod(mod, inZip);
+      throw new GoException(400, "the .mod declares module " + declared + ", not " + module);
     }
   }
 
-  private void checkZip(String repository, String module, String version, String blobId) {
-    GoModuleZip.Checked checked;
-    try (InputStream in = blobStore.open(blobId)) {
-      checked = GoModuleZip.check(in, module, version);
+  /** The zip passes Go's checks, read from its central directory. Returns its root go.mod. */
+  private byte[] checkZip(String module, String version, String blobId) {
+    try (SeekableByteChannel zip = blobStore.openChannel(blobId)) {
+      return GoModuleZip.check(zip, module, version).goMod();
     } catch (IOException e) {
       throw new GoException(500, "could not read the uploaded zip: " + e.getMessage());
     }
-    Optional<GoRegistryService.StoredFile> mod =
-        registry.findFile(repository, module, version, GoModuleFile.MOD);
-    if (mod.isPresent()) {
-      requireSameGoMod(readBlob(mod.get().blobId()), checked.goMod());
+  }
+
+  /**
+   * A zip without go.mod ({@code inZipSha256} null) pairs with any .mod; a zip with one must carry
+   * the published .mod, byte for byte.
+   */
+  private static void requireSameGoMod(String modSha256, String inZipSha256) {
+    if (inZipSha256 != null && !inZipSha256.equals(modSha256)) {
+      throw new GoException(400, "the zip's go.mod differs from the published .mod");
     }
   }
 
-  /** A zip without go.mod pairs with any .mod; a zip with one must carry the published .mod. */
-  private static void requireSameGoMod(byte[] mod, byte[] inZip) {
-    if (inZip != null && !Arrays.equals(mod, inZip)) {
-      throw new GoException(400, "the zip's go.mod differs from the published .mod");
+  private static String sha256(byte[] bytes) {
+    try {
+      return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
+    } catch (NoSuchAlgorithmException e) {
+      throw new IllegalStateException(e);
     }
   }
 

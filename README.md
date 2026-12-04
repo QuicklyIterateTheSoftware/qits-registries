@@ -36,15 +36,22 @@ row per `.info`, `.mod` or `.zip` of a version), the maven split:
 - **`go-modules`** (hosted). A version is published by PUTs of its `.mod` and `.zip` (and
   optionally `.info`) to the paths it is read from, and is visible once `.mod` and `.zip` are both
   stored. Checked on the way in: canonical semver (no leading zeros, so calver `2026.1204.81632` is
-  `v0.20261204.81632`), the major version against a `/vN` path suffix, the zip's
-  `<module>@<version>/` layout, the `.mod`'s module directive, the zip's go.mod against the `.mod`,
-  and the `.info`'s version. Every file is immutable. `@v/list`, `@latest` and a missing `.info`
+  `v0.20261204.81632`), the major version against a `/vN` path suffix, the `.mod`'s module
+  directive and the `.info`'s version. The zip is read from its central directory, as the go
+  command reads it, and checked by `golang.org/x/mod/zip`'s rules: the `<module>@<version>/`
+  prefix, clean file paths, no case-insensitive collisions, go.mod only at the root, Go's size
+  limits (500 MiB total, go.mod and LICENSE 16 MiB), local headers that agree with the directory,
+  and data that inflates to exactly its declared size and CRC. Publishes of one version are
+  serialized on a `go_module_version` row (`SELECT … FOR UPDATE`), so "the zip's go.mod equals the
+  `.mod`" holds even when both arrive at once. Every file is immutable. `@v/list`, `@latest` and a missing `.info`
   are derived from the rows. A miss is a `404`, so a GOPROXY list falls through.
 - **`go-proxy`** (pull-through cache, default `https://proxy.golang.org`). Version files are cached
   forever; `@v/list` and `@latest` are cached on a TTL in `go_proxy_document`, revalidated, and
-  served stale through an outage. Upstream's `404`/`410` pass through as themselves.
+  served stale through an outage. Upstream's `404`/`410` pass through as themselves. A version
+  query (`@v/master.info`) is forwarded only in Go's query characters.
   `/sumdb/sum.golang.org/...` is passed through to `https://sum.golang.org` unchanged and not
-  cached.
+  cached; only the protocol's forms (`latest`, `lookup/<module>@<version>`, tiles) are forwarded.
+  Every upstream URL is built segment by segment, percent-encoded, and must stay under its base.
 
 **`qits.artifacts.go.internal-module-prefix`** is the platform's module prefix,
 `qits.<QITS_DOMAIN>`. It holds the platform domain, so this library never names it: the consuming
@@ -52,7 +59,7 @@ service sets it from the domain the platform was bootstrapped with. Set, a hoste
 only modules under it, and a proxy never asks upstream for one of them.
 
 The consuming service adds the two types to its `ck_artifact_repository_type` and creates
-`go_module_file` and `go_proxy_document` from the entities, as for the other formats.
+`go_module_file`, `go_module_version` and `go_proxy_document` from the entities, as for the other formats.
 
 ### A pull-through cache holds nothing it cannot get again
 

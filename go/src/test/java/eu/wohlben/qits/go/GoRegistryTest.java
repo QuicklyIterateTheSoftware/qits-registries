@@ -15,7 +15,13 @@ import java.net.URI;
 import java.net.URL;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -180,6 +186,38 @@ class GoRegistryTest {
           + "require example.com/x v1.0.0\n").getBytes(StandardCharsets.UTF_8);
       assertStatus(201, go.put(REPO, esc + "/@v/" + V1 + ".mod", differentMod));
       assertStatus(400, go.put(REPO, esc + "/@v/" + V1 + ".zip", TinyModule.zip(module, V1)));
+    }
+  }
+
+  @Test
+  void aModAndAMismatchedZipPutAtOnceNeverBothLand() throws Exception {
+    // Each round PUTs a .mod and a .zip whose go.mod differs, at the same moment. Whichever lands
+    // second must see the first under the version lock and be refused: exactly one 201, one 400.
+    ExecutorService pool = Executors.newFixedThreadPool(2);
+    try (GoClient go = client()) {
+      for (int round = 0; round < 15; round++) {
+        String module = module("race");
+        String esc = GoModulePath.escape(module) + "/@v/" + V1;
+        byte[] otherMod =
+            (new String(TinyModule.goMod(module), StandardCharsets.UTF_8) + "// other\n")
+                .getBytes(StandardCharsets.UTF_8);
+        CyclicBarrier start = new CyclicBarrier(2);
+        Future<Integer> mod =
+            pool.submit(() -> { start.await(); return go.put(REPO, esc + ".mod", otherMod).statusCode(); });
+        Future<Integer> zip =
+            pool.submit(
+                () -> {
+                  start.await();
+                  return go.put(REPO, esc + ".zip", TinyModule.zip(module, V1)).statusCode();
+                });
+        List<Integer> statuses =
+            List.of(mod.get(30, TimeUnit.SECONDS), zip.get(30, TimeUnit.SECONDS)).stream()
+                .sorted()
+                .toList();
+        assertEquals(List.of(201, 400), statuses, "round " + round);
+      }
+    } finally {
+      pool.shutdownNow();
     }
   }
 

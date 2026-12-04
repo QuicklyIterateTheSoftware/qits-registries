@@ -4,6 +4,7 @@ import eu.wohlben.qits.artifacts.entity.GoModuleFile;
 import eu.wohlben.qits.artifacts.entity.GoProxyDocument;
 import eu.wohlben.qits.artifacts.error.GoException;
 import eu.wohlben.qits.artifacts.persistence.GoModuleFileRepository;
+import eu.wohlben.qits.artifacts.persistence.GoModuleVersionRepository;
 import eu.wohlben.qits.artifacts.persistence.GoProxyDocumentRepository;
 import eu.wohlben.qits.blobstore.entity.ArtifactRepository;
 import eu.wohlben.qits.blobstore.entity.RepositoryTypeProfile;
@@ -36,10 +37,11 @@ public class GoRegistryService {
   @Inject ArtifactRepositoryRepository repositories;
   @Inject GoModuleFileRepository files;
   @Inject GoProxyDocumentRepository documents;
+  @Inject GoModuleVersionRepository versions;
   @Inject GoAccessTracker accessTracker;
 
   /** A stored file, flattened for the serve path. */
-  public record StoredFile(String blobId, long sizeBytes, Instant createdAt) {}
+  public record StoredFile(String blobId, long sizeBytes, Instant createdAt, String goModSha256) {}
 
   /** One file of a module: which version, which kind, when it landed. */
   public record FileRef(String version, String kind, Instant createdAt) {}
@@ -80,7 +82,7 @@ public class GoRegistryService {
       String repository, String modulePath, String version, String kind) {
     return files
         .findOne(repository, modulePath, version, kind)
-        .map(row -> new StoredFile(row.blobId, row.sizeBytes, row.createdAt));
+        .map(row -> new StoredFile(row.blobId, row.sizeBytes, row.createdAt, row.goModSha256));
   }
 
   /** Every file one module has in one repository. */
@@ -99,48 +101,88 @@ public class GoRegistryService {
   }
 
   /**
+   * A check that must see the version's other files as they stand when this file is written — run
+   * under the version's lock, inside the transaction that writes the file. It may read rows
+   * ({@link #findFile}) but not blobs: the blob store keeps its own connections and must not be
+   * used inside this transaction.
+   */
+  @FunctionalInterface
+  public interface UnderLock {
+    void check();
+  }
+
+  /**
    * Writes one published file of a hosted repository.
    *
    * <p>Immutable: the same bytes again are a no-op (a retried publish must not fail), different
    * bytes are a {@code 403}. Every Go client pins the hash of each version in go.sum, so a version
    * whose bytes changed would break every build that already used it.
    *
+   * <p><b>Serialized per version.</b> The version's {@code go_module_version} row is created if
+   * absent and then locked ({@code SELECT … FOR UPDATE}); {@code underLock} runs, and the file is
+   * written, in that same transaction. A second publish of the same version waits for the lock and
+   * then sees the first one's file, so a cross-file check such as "the zip's go.mod equals the .mod"
+   * cannot be raced past. Expensive checks of the file itself belong before this call, not in
+   * {@code underLock}: the lock is held while it runs.
+   *
+   * @param goModSha256 on a {@code zip}: the sha256 of its root go.mod, or null; else null
    * @return true when the file was new, false when the identical file was already stored
-   * @throws GoException {@code 403} on different bytes for a stored file
+   * @throws GoException {@code 403} on different bytes for a stored file, or whatever {@code
+   *     underLock} throws (nothing is written then)
    */
   @ActivateRequestContext
   public boolean publish(
       String repository, String modulePath, String version, String kind, String blobId,
-      long sizeBytes) {
-    Optional<StoredFile> existing = findFile(repository, modulePath, version, kind);
-    if (existing.isEmpty()) {
-      try {
-        QuarkusTransaction.requiringNew()
-            .run(
-                () ->
-                    files.store(
-                        repository, modulePath, version, kind, blobId, sizeBytes, Instant.now()));
-        return true;
-      } catch (RuntimeException raced) {
-        if (!isDuplicateKey(raced)) {
-          throw raced;
-        }
-        existing = findFile(repository, modulePath, version, kind);
+      long sizeBytes, String goModSha256, UnderLock underLock) {
+    ensureVersionRow(repository, modulePath, version);
+    return QuarkusTransaction.requiringNew()
+        .call(
+            () -> {
+              versions
+                  .lock(repository, modulePath, version)
+                  .orElseThrow(
+                      () ->
+                          new GoException(
+                              409, modulePath + "@" + version + " was removed during the publish"));
+              Optional<StoredFile> existing = findFile(repository, modulePath, version, kind);
+              if (existing.isPresent()) {
+                if (existing.get().blobId().equals(blobId)) {
+                  return false;
+                }
+                throw new GoException(
+                    403,
+                    "cannot publish over the existing ."
+                        + kind
+                        + " of "
+                        + modulePath
+                        + "@"
+                        + version
+                        + " — a published version is immutable; publish a new version");
+              }
+              underLock.check();
+              files.store(
+                  repository, modulePath, version, kind, blobId, sizeBytes, goModSha256,
+                  Instant.now());
+              return true;
+            });
+  }
+
+  /** Creates the version's lock row unless it exists; a concurrent create is not an error. */
+  private void ensureVersionRow(String repository, String modulePath, String version) {
+    if (QuarkusTransaction.requiringNew()
+        .call(() -> versions.findByIdOptional(
+            new eu.wohlben.qits.artifacts.entity.GoModuleVersionId(
+                repository, modulePath, version)).isPresent())) {
+      return;
+    }
+    try {
+      QuarkusTransaction.requiringNew()
+          .run(() -> versions.create(repository, modulePath, version, Instant.now()));
+    } catch (RuntimeException raced) {
+      if (!isDuplicateKey(raced)) {
+        throw raced;
       }
     }
-    StoredFile stored = existing.orElseThrow();
-    if (stored.blobId().equals(blobId)) {
-      return false;
-    }
-    throw new GoException(
-        403,
-        "cannot publish over the existing ."
-            + kind
-            + " of "
-            + modulePath
-            + "@"
-            + version
-            + " — a published version is immutable; publish a new version");
   }
 
   /**
@@ -160,6 +202,7 @@ public class GoRegistryService {
               + " to collect — the store moved since the plan was computed");
     }
     rows.forEach(files::delete);
+    versions.deleteVersion(repository, modulePath, version);
   }
 
   // --- the pull-through cache -------------------------------------------------------------------
@@ -174,7 +217,8 @@ public class GoRegistryService {
           .run(
               () ->
                   files.store(
-                      repository, modulePath, version, kind, blobId, sizeBytes, Instant.now()));
+                      repository, modulePath, version, kind, blobId, sizeBytes, null,
+                      Instant.now()));
     } catch (RuntimeException raced) {
       if (!isDuplicateKey(raced)) {
         throw raced;

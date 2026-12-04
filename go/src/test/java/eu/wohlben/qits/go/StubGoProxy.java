@@ -98,6 +98,16 @@ final class StubGoProxy {
     return counters().path("requests").path(path).asInt();
   }
 
+  /** How many requests reached any path. */
+  int totalRequests() {
+    int total = 0;
+    var requests = counters().path("requests");
+    for (var value : requests) {
+      total += value.asInt();
+    }
+    return total;
+  }
+
   /** How many requests carried If-None-Match. */
   int conditionalRequests() {
     return counters().path("conditional").asInt();
